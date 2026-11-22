@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Kitsos DMARC & TLS Reporting API
-  version: "1.11.0"
+  version: "1.12.0"
   description: >
     Receive and inspect aggregate DMARC and SMTP TLS reports for verified domains.
     Public endpoints accept Kitsos API keys and short-lived session API keys
@@ -183,6 +183,7 @@ components:
         period_end: { type: integer, format: int64, nullable: true }
         reported_domain: { type: string, nullable: true }
         raw_expires_at: { type: integer, format: int64, nullable: true }
+        parent_report_id: { type: string, format: uuid, nullable: true, description: ID of the first report from the same accepted email, for additional reports. }
     DmarcRecord:
       type: object
       properties:
