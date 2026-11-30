@@ -19,6 +19,9 @@ info:
     url: https://kitsos.net/terms
 servers:
   - url: https://dns.api.kitsos.net/v1
+    description: Production
+  - url: http://dns.api.kitsoswqtmo5yf4kztxamfecteijy7peudbbr3dcstngjimfhvl5rnyd.onion/v1
+    description: TOR
 
 externalDocs:
   description: Kitsos API documentation

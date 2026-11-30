@@ -14,6 +14,9 @@ info:
     url: 'https://kitsos.net/terms'
 servers:
   - url: 'https://utility.api.kitsos.net/v1'
+    description: Production
+  - url: 'http://utility.api.kitsoswqtmo5yf4kztxamfecteijy7peudbbr3dcstngjimfhvl5rnyd.onion/v1'
+    description: TOR
 tags:
   - { name: Default, description: Health check. }
   - { name: Crypt, description: 'Secure password, token, number and hash operations.' }

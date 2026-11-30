@@ -19,6 +19,8 @@ info:
 servers:
   - url: https://notification.api.kitsos.net
     description: Production
+  - url: 'http://notification.api.kitsoswqtmo5yf4kztxamfecteijy7peudbbr3dcstngjimfhvl5rnyd.onion'
+    description: TOR  
 tags:
   - name: Notifications
     description: User-wide notification inbox.

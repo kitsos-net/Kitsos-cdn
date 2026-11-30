@@ -13,6 +13,8 @@ info:
 servers:
   - url: https://keys.api.kitsos.net
     description: Production
+  - url:  http://keys.api.kitsoswqtmo5yf4kztxamfecteijy7peudbbr3dcstngjimfhvl5rnyd.onion
+    description: TOR
 tags:
   - name: Default
     description: Service availability.
