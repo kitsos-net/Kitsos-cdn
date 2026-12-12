@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Kitsos DMARC & TLS Reporting API
-  version: "1.12.0"
+  version: "1.13.0"
   description: >
     Receive and inspect aggregate DMARC and SMTP TLS reports for verified domains.
     Public endpoints accept Kitsos API keys and short-lived session API keys
@@ -187,6 +187,12 @@ components:
         reported_domain: { type: string, nullable: true }
         raw_expires_at: { type: integer, format: int64, nullable: true }
         parent_report_id: { type: string, format: uuid, nullable: true, description: ID of the first report from the same accepted email, for additional reports. }
+        authenticated_sender_domain: { type: string, nullable: true }
+        xml_sender_domain: { type: string, nullable: true }
+        trust_level: { type: string, enum: [verified, unverified, suspicious] }
+        trust_reasons:
+          type: array
+          items: { type: string }
     DmarcRecord:
       type: object
       properties:
@@ -664,6 +670,10 @@ paths:
         - name: status
           in: query
           schema: { type: string, enum: [received, queued, processing, completed, duplicate, quota_buffered, quota_dropped, failed] }
+        - name: trustLevel
+          in: query
+          schema: { type: string, enum: [verified, unverified, suspicious] }
+          description: Filter by report trust classification.
         - name: from
           in: query
           schema: { type: integer, minimum: 0, maximum: 9999999999 }
@@ -694,6 +704,20 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteDmarcReport
+      tags: [Reports]
+      summary: Delete a report and immediately update domain statistics
+      x-kitsos-scope: dmarc:manage
+      parameters:
+        - { $ref: '#/components/parameters/DomainId' }
+        - { $ref: '#/components/parameters/ReportId' }
+      responses:
+        '204':
+          description: Report permanently deleted
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
   /domains/{id}/reports/{reportId}/raw:
     get:
