@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Kitsos Keys Admin API
   description: Administrative and analytics API for managing and observing the Kitsos platform. Admin endpoints require an administrator Clerk session; analytics endpoints require an admin-owned analytics API key.
-  version: "1.1.0"
+  version: "1.5.1"
   contact:
     name: Kitsos Support
     url: https://kitsos.net/contact
@@ -13,7 +13,7 @@ info:
 servers:
   - url: https://keys.api.kitsos.net
     description: Production
-  - url:  http://keys.api.kitsoswqtmo5yf4kztxamfecteijy7peudbbr3dcstngjimfhvl5rnyd.onion
+  - url: http://keys.api.kitsoswqtmo5yf4kztxamfecteijy7peudbbr3dcstngjimfhvl5rnyd.onion
     description: TOR
 tags:
   - name: Default
@@ -39,15 +39,16 @@ components:
     Group: { type: object, properties: { id: { type: string }, name: { type: string }, description: { type: string, nullable: true } } }
     Policy: { type: object, properties: { id: { type: string }, appId: { type: string }, subjectType: { type: string, enum: [user, group] }, subjectId: { type: string }, scopes: { type: array, items: { type: string } } } }
     KeyPermission: { type: object, required: [appId, scopes], properties: { appId: { type: string, maxLength: 63 }, scopes: { type: array, minItems: 1, maxItems: 100, items: { type: string, maxLength: 100 } } } }
-    ApiKey: { type: object, properties: { id: { type: string }, user_id: { type: string }, permissions: { type: array, minItems: 1, maxItems: 20, items: { $ref: '#/components/schemas/KeyPermission' } }, appId: { type: string, description: Compatibility field present only for single-app keys. }, name: { type: string, nullable: true }, description: { type: string, maxLength: 2000, nullable: true }, status: { type: string, enum: [active, revoked, expired] }, scopes: { type: array, items: { type: string }, description: Compatibility field present only for single-app keys. }, expires_at: { type: integer, nullable: true }, last_used_at: { type: integer, nullable: true }, created_at: { type: integer } } }
+    ApiKey: { type: object, properties: { id: { type: string }, user_id: { type: string }, permissions: { type: array, minItems: 1, maxItems: 20, items: { $ref: '#/components/schemas/KeyPermission' } }, appId: { type: string, description: Compatibility field present only for single-app keys. }, name: { type: string, nullable: true }, description: { type: string, maxLength: 2000, nullable: true }, status: { type: string, enum: [active, revoked, expired] }, keyType: { type: string, enum: [standard, session] }, scopes: { type: array, items: { type: string }, description: Compatibility field present only for single-app keys. }, expires_at: { type: integer, nullable: true }, last_used_at: { type: integer, nullable: true }, created_at: { type: integer } } }
     ApiKeyCreated:
       allOf:
         - $ref: '#/components/schemas/ApiKey'
         - type: object
           properties: { key: { type: string, description: Raw API key — shown only once, at creation time. } }
     Error: { type: object, properties: { error: { type: string }, message: { type: string } } }
-    LimitIncreaseRequest: { type: object, properties: { id: { type: string }, user_id: { type: string }, app_id: { type: string }, limit_type: { type: string }, requested_value: { type: integer }, reason: { type: string, nullable: true }, status: { type: string, enum: [pending, approved, denied] } } }
-    AuditLogEntry: { type: object, properties: { id: { type: string }, user_id: { type: string, nullable: true }, app_id: { type: string, nullable: true }, action: { type: string }, result: { type: string, enum: [allowed, denied] }, reason: { type: string, nullable: true }, created_at: { type: integer } } }
+    LimitIncreaseRequest: { type: object, properties: { id: { type: string }, user_id: { type: string }, app_id: { type: string }, limit_type: { type: string }, requested_value: { type: integer }, current_value: { type: integer, nullable: true }, approved_value: { type: integer, nullable: true }, reason: { type: string, nullable: true }, decision_comment: { type: string, maxLength: 2000, nullable: true }, status: { type: string, enum: [pending, approved, denied] }, reviewed_by: { type: string, nullable: true }, reviewed_at: { type: integer, nullable: true } } }
+    AuditLogEntry: { type: object, properties: { id: { type: string }, schema_version: { type: integer, enum: [2] }, created_at: { type: integer }, expires_at: { type: integer }, retention_class: { type: string, enum: [standard_180d, security_365d] }, service: { type: string }, environment: { type: string }, event_name: { type: string }, event_category: { type: string }, actor_user_id: { type: string, nullable: true }, actor_session_id: { type: string, nullable: true }, auth_method: { type: string, nullable: true }, credential_type: { type: string, nullable: true }, credential_id: { type: string, nullable: true }, resource_type: { type: string, nullable: true }, resource_id: { type: string, nullable: true }, related_resource_type: { type: string, nullable: true }, related_resource_id: { type: string, nullable: true }, outcome: { type: string, enum: [success, failed, denied, partial] }, reason_code: { type: string, nullable: true }, changed_fields: { type: array, items: { type: string } }, trace_id: { type: string, nullable: true }, cloudflare_ray_id: { type: string, nullable: true } } }
+    AdminActivityEntry: { type: object, properties: { id: { type: string }, sequence: { type: integer }, admin_user_id: { type: string }, occurred_at: { type: integer }, action: { type: string }, category: { type: string }, target_type: { type: string, nullable: true }, target_id: { type: string, nullable: true }, target_email: { type: string, nullable: true }, request_method: { type: string }, request_path: { type: string }, status_code: { type: integer }, canonical_payload: { type: string }, previous_hash: { type: string, nullable: true }, entry_hash: { type: string }, predecessor_entry_hash: { type: string, nullable: true } } }
 security:
   - clerkSession: []
 paths:
@@ -57,6 +58,43 @@ paths:
       summary: Health check
       security: []
       responses: { "200": { description: OK } }
+  /v1/admin/session:
+    get: { tags: [Admin], summary: Verify the Clerk session and server-side admin-group membership, responses: { "200": { description: Authenticated administrator }, "403": { description: Not an administrator } } }
+  /v1/admin/statistics:
+    get:
+      tags: [Admin]
+      summary: Get Admin Console KPIs, daily request outcomes, and rankings
+      parameters: [{ name: days, in: query, schema: { type: integer, minimum: 1, maximum: 366, default: 30 } }]
+      responses: { "200": { description: Platform statistics }, "400": { description: Invalid time window } }
+  /v1/admin/axiom/statistics:
+    get:
+      tags: [Admin]
+      summary: Query fixed privacy-safe request and product-event statistics from Axiom EU
+      description: The read-only Axiom query token remains server-side and is separate from the ingest token. Arbitrary APL is not accepted from clients.
+      parameters:
+        - { name: days, in: query, schema: { type: integer, minimum: 1, maximum: 366, default: 30 } }
+        - { name: userId, in: query, schema: { type: string, maxLength: 100 } }
+      responses:
+        "200": { description: Axiom request totals, success and error rates, exact HTTP-status distribution, daily server-span aggregates, and semantic-event aggregates }
+        "502": { description: Axiom query unavailable }
+        "503": { description: Axiom is not configured }
+  /v1/admin/axiom/logs:
+    get:
+      tags: [Admin]
+      summary: Search privacy-safe API schema-v4 or Clerk schema-v2 Axiom logs
+      description: Uses fixed, server-built APL projections. Axiom credentials and arbitrary APL are never exposed to the browser. Results are limited to the 30-day retention window and include every field defined by the applicable logging standard when present.
+      parameters:
+        - { name: source, in: query, schema: { type: string, enum: [api, clerk], default: api } }
+        - { name: kind, in: query, description: Ignored for Clerk events, schema: { type: string, enum: [all, requests, events], default: all } }
+        - { name: days, in: query, schema: { type: integer, minimum: 1, maximum: 30, default: 7 } }
+        - { name: search, in: query, schema: { type: string, maxLength: 200 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 5000, default: 0 } }
+      responses:
+        "200": { description: Bounded log page with source, retention, structured items, and hasMore }
+        "400": { description: Invalid query }
+        "502": { description: Axiom query failed }
+        "503": { description: Selected Axiom source is not configured }
   /v1/admin/apps:
     get: { tags: [Admin], summary: List all apps, responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/App' } } } } } } }
     post:
@@ -65,19 +103,76 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [id, name], properties: { id: { type: string }, name: { type: string }, description: { type: string }, environment: { type: string } } } } } }
       responses: { "201": { description: Created } }
   /v1/admin/apps/{appId}:
+    get: { tags: [Admin], summary: Get an app with scopes and entity counts, parameters: [{ name: appId, in: path, required: true, schema: { type: string } }], responses: { "200": { description: App detail }, "404": { description: Not found } } }
+    patch: { tags: [Admin], summary: Update an app, parameters: [{ name: appId, in: path, required: true, schema: { type: string } }], requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { name: { type: string }, description: { type: string, nullable: true }, environment: { type: string, enum: [production, staging, dev] } } } } } }, responses: { "204": { description: Updated }, "404": { description: Not found } } }
     delete: { tags: [Admin], summary: Delete an app, parameters: [{ name: appId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: No Content } } }
   /v1/admin/apps/{appId}/scopes:
-    post: { tags: [Admin], summary: Add a scope to an app, parameters: [{ name: appId, in: path, required: true, schema: { type: string } }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [scope], properties: { scope: { type: string }, description: { type: string } } } } } }, responses: { "201": { description: Created } } }
+    post: { tags: [Admin], summary: Add or update an app scope, parameters: [{ name: appId, in: path, required: true, schema: { type: string } }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [scope], properties: { scope: { type: string }, description: { type: string }, displayName: { type: string }, accessType: { type: string, enum: [read, write, send] }, mcpExposable: { type: boolean } } } } } }, responses: { "201": { description: Created or updated } } }
   /v1/admin/apps/{appId}/scopes/{scope}:
     delete: { tags: [Admin], summary: Remove a scope from an app, parameters: [{ name: appId, in: path, required: true, schema: { type: string } }, { name: scope, in: path, required: true, schema: { type: string } }], responses: { "204": { description: No Content } } }
   /v1/admin/users:
     get: { tags: [Admin], summary: List all users, responses: { "200": { description: OK } } }
   /v1/admin/users/{userId}:
+    get: { tags: [Admin], summary: Get a complete user detail including Clerk metadata, groups, policies, keys, limits, daily usage, MCP clients, resources, and audit history, parameters: [{ name: userId, in: path, required: true, schema: { type: string } }], responses: { "200": { description: Complete user detail }, "404": { description: Not found } } }
     patch: { tags: [Admin], summary: Update a user's status, parameters: [{ name: userId, in: path, required: true, schema: { type: string } }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [status], properties: { status: { type: string, enum: [active, deactivated, pending_deletion, deleted] } } } } } }, responses: { "204": { description: No Content } } }
+  /v1/admin/users/{userId}/export:
+    get:
+      tags: [Admin]
+      summary: Download a complete user-data ZIP
+      description: Includes the Clerk account snapshot, all D1 tables owned by the user, relational Keys/Verify data, audit history, related admin activity, and retained Axiom telemetry. Operational credentials and hashes are redacted.
+      parameters: [{ name: userId, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: ZIP archive, content: { application/zip: { schema: { type: string, format: binary } } } }
+        "404": { description: User not found }
+  /v1/admin/users/{userId}/metadata:
+    put:
+      tags: [Admin]
+      summary: Replace one or more Clerk metadata areas
+      description: Uses Clerk's dedicated metadata endpoint. Each supplied public, private, or unsafe metadata object is replaced completely; omitted areas remain unchanged.
+      parameters: [{ name: userId, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                publicMetadata: { type: object, additionalProperties: true }
+                privateMetadata: { type: object, additionalProperties: true }
+                unsafeMetadata: { type: object, additionalProperties: true }
+              minProperties: 1
+      responses:
+        "200": { description: Updated Clerk account }
+        "400": { description: Invalid or oversized metadata }
+        "404": { description: User not found }
+        "502": { description: Clerk metadata update failed }
+  /v1/admin/users/{userId}/statistics:
+    get:
+      tags: [Admin]
+      summary: Get daily audit, product-usage, and quota statistics for one user
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string } }
+        - { name: days, in: query, schema: { type: integer, minimum: 1, maximum: 366, default: 30 } }
+      responses: { "200": { description: User statistics with one point for every selected calendar day } }
+  /v1/admin/users/{userId}/clerk-activity:
+    get:
+      tags: [Admin]
+      summary: Get one user's historical privacy-reduced Clerk events from Axiom
+      description: Current identity state still comes from Clerk. This endpoint returns optional schema-v2 historical observations only and tolerates deleted users and unknown future event types.
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string } }
+        - { name: days, in: query, schema: { type: integer, minimum: 1, maximum: 30, default: 30 } }
+      responses:
+        "200": { description: Clerk event history, family counts, and security summary }
+        "400": { description: Invalid range }
+  /v1/admin/users/{userId}/groups:
+    post: { tags: [Admin], summary: Atomically replace a user's group memberships, parameters: [{ name: userId, in: path, required: true, schema: { type: string } }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [groupIds], properties: { groupIds: { type: array, maxItems: 100, items: { type: string } } } } } } }, responses: { "204": { description: Memberships replaced } } }
   /v1/admin/groups:
     get: { tags: [Admin], summary: List all groups, responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Group' } } } } } } }
     post: { tags: [Admin], summary: Create a group, requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string }, description: { type: string } } } } } }, responses: { "201": { description: Created } } }
   /v1/admin/groups/{groupId}:
+    get: { tags: [Admin], summary: Get a group with members and policies, parameters: [{ name: groupId, in: path, required: true, schema: { type: string } }], responses: { "200": { description: Group detail }, "404": { description: Not found } } }
+    patch: { tags: [Admin], summary: Update a group, parameters: [{ name: groupId, in: path, required: true, schema: { type: string } }], requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { name: { type: string }, description: { type: string, nullable: true } } } } } }, responses: { "204": { description: Updated }, "404": { description: Not found } } }
     delete: { tags: [Admin], summary: Delete a group, parameters: [{ name: groupId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: No Content } } }
   /v1/admin/groups/{groupId}/members:
     post: { tags: [Admin], summary: Add a user to a group, parameters: [{ name: groupId, in: path, required: true, schema: { type: string } }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [userId], properties: { userId: { type: string } } } } } }, responses: { "204": { description: No Content } } }
@@ -90,7 +185,7 @@ paths:
     delete: { tags: [Admin], summary: Delete a policy, parameters: [{ name: policyId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: No Content } } }
   /v1/admin/api-keys:
     get: { tags: [Admin], summary: List API keys (any user), parameters: [{ name: userId, in: query, schema: { type: string } }], responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/ApiKey' } } } } } } }
-    post: { tags: [Admin], summary: Create an API key for any user, requestBody: { required: true, content: { application/json: { schema: { type: object, required: [userId], properties: { userId: { type: string, maxLength: 100 }, appId: { type: string, maxLength: 63 }, name: { type: string, maxLength: 100 }, description: { type: string, maxLength: 2000 }, scopes: { type: array, minItems: 1, maxItems: 100, items: { type: string, maxLength: 100 } }, permissions: { type: array, minItems: 1, maxItems: 20, items: { $ref: '#/components/schemas/KeyPermission' } }, expiresAt: { type: integer, description: Optional Unix timestamp in the future, no more than 10 years away. } }, oneOf: [{ required: [permissions] }, { required: [appId, scopes] }] } } } }, responses: { "201": { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/ApiKeyCreated' } } } } } }
+    post: { tags: [Admin], summary: Create an API key for any user, requestBody: { required: true, content: { application/json: { schema: { type: object, required: [userId], properties: { userId: { type: string, maxLength: 100 }, appId: { type: string, maxLength: 63 }, name: { type: string, maxLength: 100 }, description: { type: string, maxLength: 2000 }, scopes: { type: array, minItems: 1, maxItems: 100, items: { type: string, maxLength: 100 } }, permissions: { type: array, minItems: 1, maxItems: 20, items: { $ref: '#/components/schemas/KeyPermission' } }, expiresAt: { oneOf: [{ type: integer }, { type: string, format: date-time }], description: Optional Unix-seconds or RFC 3339 timestamp in the future, no more than 10 years away. } }, oneOf: [{ required: [permissions] }, { required: [appId, scopes] }] } } } }, responses: { "201": { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/ApiKeyCreated' } } } } } }
   /v1/admin/api-keys/{keyId}:
     delete: { tags: [Admin], summary: Revoke an API key, parameters: [{ name: keyId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: No Content } } }
   /v1/admin/api-keys/{keyId}/rotate:
@@ -107,21 +202,70 @@ paths:
   /v1/admin/usage-limits:
     get: { tags: [Admin], summary: List usage limits, parameters: [{ name: userId, in: query, schema: { type: string } }], responses: { "200": { description: OK } } }
     post: { tags: [Admin], summary: Set a usage limit, requestBody: { required: true, content: { application/json: { schema: { type: object, required: [userId, appId, limitType, limitValue], properties: { userId: { type: string }, appId: { type: string }, limitType: { type: string }, limitValue: { type: integer }, isOverride: { type: boolean } } } } } }, responses: { "201": { description: Created } } }
+  /v1/admin/usage-limits/catalog:
+    get: { tags: [Admin], summary: List global default and maximum limits across all products (including Mail v2, HME, Verify, DNS Hosting, DMARC, and Keys API), responses: { "200": { description: Limit catalog } } }
+  /v1/admin/usage-limits/{limitId}:
+    delete: { tags: [Admin], summary: Delete a stored limit and restore the next effective/default value, parameters: [{ name: limitId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: Deleted }, "404": { description: Not found } } }
+  /v1/admin/mcp-connections:
+    get: { tags: [Admin], summary: List MCP client connections, parameters: [{ name: userId, in: query, schema: { type: string } }], responses: { "200": { description: Connections without OAuth tokens } } }
+  /v1/admin/mcp-connections/{delegationId}:
+    delete: { tags: [Admin], summary: Remove an MCP connection, parameters: [{ name: delegationId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: Removed }, "404": { description: Not found } } }
+  /v1/admin/resources:
+    get: { tags: [Admin], summary: List verified resources and grants without secret verification tokens, parameters: [{ name: userId, in: query, schema: { type: string } }], responses: { "200": { description: Resource inventory } } }
+    post:
+      tags: [Admin]
+      summary: Add a resource for a user and optionally mark it verified immediately
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [userId, resourceType, value], properties: { userId: { type: string }, resourceType: { type: string }, value: { type: string, maxLength: 500 }, method: { type: string, default: admin }, verified: { type: boolean, default: true }, scopes: { type: array, maxItems: 100, items: { type: string } } } } } } }
+      responses: { "201": { description: Resource ownership created or updated }, "409": { description: Existing resource is still in use and cannot be unverified } }
+  /v1/admin/resources/{resourceId}/verifications/{userId}:
+    patch: { tags: [Admin], summary: Mark a user's resource verified or unverified, parameters: [{ name: resourceId, in: path, required: true, schema: { type: string } }, { name: userId, in: path, required: true, schema: { type: string } }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [verified], properties: { verified: { type: boolean }, scopes: { type: array, items: { type: string } } } } } } }, responses: { "204": { description: Updated }, "409": { description: Resource is still in use } } }
+  /v1/admin/resources/{resourceId}/owners/{userId}:
+    delete: { tags: [Admin], summary: Remove a user's verification and grant for a resource, parameters: [{ name: resourceId, in: path, required: true, schema: { type: string } }, { name: userId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: Removed }, "409": { description: Resource is still in use } } }
+  /v1/admin/resources/{resourceId}/grants/{userId}:
+    delete: { tags: [Admin], summary: Revoke a user's resource grant when no product object still depends on it, parameters: [{ name: resourceId, in: path, required: true, schema: { type: string } }, { name: userId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: Revoked }, "404": { description: Not found }, "409": { description: Resource is still in use } } }
+  /v1/admin/ip-allowlist:
+    get: { tags: [Admin], summary: List user IP allowlist entries, parameters: [{ name: userId, in: query, schema: { type: string } }], responses: { "200": { description: Entries } } }
+    post: { tags: [Admin], summary: Add a user IP allowlist entry, requestBody: { required: true, content: { application/json: { schema: { type: object, required: [userId, cidr], properties: { userId: { type: string }, cidr: { type: string } } } } } }, responses: { "201": { description: Added } } }
+    delete: { tags: [Admin], summary: Delete a user IP allowlist entry, parameters: [{ name: userId, in: query, required: true, schema: { type: string } }, { name: cidr, in: query, required: true, schema: { type: string } }], responses: { "204": { description: Deleted } } }
+  /v1/admin/rate-limit-rules:
+    get: { tags: [Admin], summary: List database-backed rate-limit rules, responses: { "200": { description: Rules } } }
+    post: { tags: [Admin], summary: Create a rate-limit rule, requestBody: { required: true, content: { application/json: { schema: { type: object, required: [appId, windowSeconds, maxRequests], properties: { appId: { type: string }, scope: { type: string }, windowSeconds: { type: integer, minimum: 1, maximum: 86400 }, maxRequests: { type: integer, minimum: 1 } } } } } }, responses: { "201": { description: Created } } }
+  /v1/admin/rate-limit-rules/{ruleId}:
+    delete: { tags: [Admin], summary: Delete a rate-limit rule, parameters: [{ name: ruleId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: Deleted }, "404": { description: Not found } } }
   /v1/admin/limit-increase-requests:
-    get: { tags: [Admin], summary: List limit increase requests, parameters: [{ name: status, in: query, schema: { type: string, default: pending } }], responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/LimitIncreaseRequest' } } } } } } }
+    get: { tags: [Admin], summary: List limit increase requests, parameters: [{ name: status, in: query, schema: { type: string, enum: [all, pending, approved, denied], default: pending } }, { name: userId, in: query, schema: { type: string } }], responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/LimitIncreaseRequest' } } } } } } }
+  /v1/admin/limit-increase-requests-summary:
+    get: { tags: [Admin], summary: Count all increase requests by status, responses: { "200": { description: Total, pending, approved, and denied counts } } }
   /v1/admin/limit-increase-requests/{reqId}/approve:
-    post: { tags: [Admin], summary: Approve a limit increase request (creates the usage_limits override), parameters: [{ name: reqId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: No Content } } }
+    post: { tags: [Admin], summary: Approve all or part of a limit increase request and optionally add a user-visible comment, parameters: [{ name: reqId, in: path, required: true, schema: { type: string } }], requestBody: { content: { application/json: { schema: { type: object, properties: { approvedValue: { type: integer, minimum: 1, description: Defaults to the requested value and cannot exceed it. }, comment: { type: string, maxLength: 2000 } } } } } }, responses: { "204": { description: Approved } } }
   /v1/admin/limit-increase-requests/{reqId}/deny:
-    post: { tags: [Admin], summary: Deny a limit increase request, parameters: [{ name: reqId, in: path, required: true, schema: { type: string } }], responses: { "204": { description: No Content } } }
+    post: { tags: [Admin], summary: Deny a limit increase request with an optional user-visible comment, parameters: [{ name: reqId, in: path, required: true, schema: { type: string } }], requestBody: { content: { application/json: { schema: { type: object, properties: { comment: { type: string, maxLength: 2000 } } } } } }, responses: { "204": { description: Denied } } }
   /v1/admin/audit-log:
-    get: { tags: [Admin], summary: List audit log entries, parameters: [{ name: userId, in: query, schema: { type: string } }, { name: limit, in: query, schema: { type: integer, default: 100, maximum: 500 } }], responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AuditLogEntry' } } } } } } }
+    get: { tags: [Admin], summary: Search and paginate schema-v2 audit log entries, parameters: [{ name: userId, in: query, schema: { type: string } }, { name: appId, in: query, description: Service name, schema: { type: string } }, { name: result, in: query, schema: { type: string, enum: [success, failed, denied, partial] } }, { name: search, in: query, description: "Searches event, reason, resource, service, user ID, name, and email", schema: { type: string, maxLength: 200 } }, { name: limit, in: query, schema: { type: integer, default: 100, maximum: 500 } }, { name: offset, in: query, schema: { type: integer, minimum: 0 } }, { name: includeTotal, in: query, description: "Return an items/total envelope instead of the compatibility array", schema: { type: boolean, default: false } }], responses: { "200": { description: Audit entries or a paginated envelope } } }
+  /v1/admin/activity-events:
+    post:
+      tags: [Admin]
+      summary: Record a deliberate Admin Console view or debounced search
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [action, view], properties: { action: { type: string, enum: [view, search] }, view: { type: string, maxLength: 100 }, targetType: { type: string, maxLength: 100 }, targetId: { type: string, maxLength: 300 }, search: { type: string, maxLength: 200 }, filters: { type: array, maxItems: 20, items: { type: string } } } } } } }
+      responses: { "204": { description: Activity appended to the hash chain } }
+  /v1/admin/activity-log:
+    get:
+      tags: [Admin]
+      summary: Search and paginate the tamper-evident Admin Console activity chain
+      description: Returns the canonical payload, own hash, predecessor hash, and current head so the browser can independently verify every displayed row.
+      parameters:
+        - { name: search, in: query, schema: { type: string, maxLength: 200 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200": { description: Activity entries, total, chain head, and integrity contract }
   /v1/analytics/overview:
     get:
       tags: [Analytics]
       summary: Get current platform entity counts
       security: [{ analyticsApiKey: [] }]
       responses:
-        "200": { description: Current counts for users, apps, HME aliases, resources, templates, and webhooks }
+        "200": { description: Current counts for users, apps, HME aliases, Mail v2 addresses/rules/webhooks, resources, and templates }
         "401": { description: Missing, invalid, or expired API key, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "403": { description: "Key is missing analytics:read or its owner is not an admin" }
   /v1/analytics/top-users:

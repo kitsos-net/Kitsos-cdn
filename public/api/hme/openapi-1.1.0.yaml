@@ -1,0 +1,207 @@
+openapi: 3.0.3
+info:
+  title: Kitsos Hide My Email API
+  version: "1.1.0"
+  description: >
+    Manage forwarding aliases. Every destination address must have a current
+    Kitsos email_address resource grant (explicit or inherited from an exact
+    verified zone) and a verified Cloudflare Email Routing destination
+    managed centrally by `apps/verify` via `VERIFY_DESTINATIONS` (shared
+    with Kitsos Mail, so one Cloudflare confirmation satisfies both products).
+    As the apex catch-all Worker for `kitsos.net`, this Worker also delegates
+    incoming `*@mail.kitsos.net` traffic to Kitsos Mail (`MAIL_INBOUND`).
+    Metadata bodies are limited to 64 KiB and inbound messages to 10 MiB.
+  contact:
+    name: Kitsos
+    url: https://kitsos.net/contact
+    email: support@services.kitsos.net
+  termsOfService: https://kitsos.net/terms
+  license:
+    name: Proprietary
+    url: https://kitsos.net/terms
+servers:
+  - url: https://hme.api.kitsos.net/v1
+    description: Production
+  - url: http://hme.api.kitsoswqtmo5yf4kztxamfecteijy7peudbbr3dcstngjimfhvl5rnyd.onion/v1
+    description: TOR
+externalDocs:
+  description: Kitsos API documentation
+  url: https://docs.api.kitsos.net/hme
+
+components:
+  parameters:
+    PageLimit:
+      name: limit
+      in: query
+      schema: { type: integer, default: 100, minimum: 1, maximum: 500 }
+    PageOffset:
+      name: offset
+      in: query
+      schema: { type: integer, default: 0, minimum: 0, maximum: 100000 }
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: A Kitsos API key or a policy-scoped Clerk session.
+  schemas:
+    Alias:
+      type: object
+      required: [id, alias, domain, forward_to, status, emails_forwarded, created_at]
+      properties:
+        id: { type: string }
+        alias: { type: string }
+        domain: { type: string, example: hme.kitsos.net }
+        forward_to: { type: string, format: email, maxLength: 320 }
+        label: { type: string, nullable: true }
+        status: { type: string, enum: [active, disabled] }
+        emails_forwarded: { type: integer }
+        last_forwarded_at: { type: integer, nullable: true }
+        created_at: { type: integer }
+    HmeDestination:
+      type: object
+      required: [email, status]
+      properties:
+        email: { type: string, format: email }
+        status: { type: string, enum: [missing, pending, verified] }
+        verified_at: { type: integer, nullable: true }
+        last_checked_at: { type: integer, nullable: true }
+        confirmationEmailSent: { type: boolean }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        message: { type: string, description: Present for errors such as an expired API key. }
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      security: []
+      responses:
+        "200": { description: OK }
+
+  /aliases:
+    get:
+      summary: List the caller's aliases
+      parameters:
+        - { $ref: "#/components/parameters/PageLimit" }
+        - { $ref: "#/components/parameters/PageOffset" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Alias" }
+    post:
+      summary: Create an alias
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [forwardTo]
+              properties:
+                forwardTo:
+                  type: string
+                  format: email
+                  maxLength: 90
+                  description: Must be covered by an explicit email-address verification or an exactly matching verified zone, and have a verified Cloudflare Email Routing destination.
+                label: { type: string, maxLength: 200 }
+      responses:
+        "201": { description: Created }
+        "400":
+          description: Invalid request body
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: Destination address is not granted or its Cloudflare confirmation is pending/not requested
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: Rate or alias limit exceeded
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /aliases/{aliasId}:
+    parameters:
+      - { name: aliasId, in: path, required: true, schema: { type: string } }
+    patch:
+      summary: Update an alias
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string, enum: [active, disabled] }
+                label: { type: string, maxLength: 200 }
+                forwardTo: { type: string, format: email, maxLength: 90 }
+      responses:
+        "204": { description: Updated }
+        "400":
+          description: Invalid request body
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: Destination address is not granted or its Cloudflare confirmation is pending/not requested
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    delete:
+      summary: Delete an alias
+      responses:
+        "204": { description: Deleted or already absent }
+
+  /destinations:
+    get:
+      summary: List the caller's Cloudflare forwarding-destination statuses
+      responses:
+        "200":
+          description: Destination addresses and their pending or verified Cloudflare status
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/HmeDestination" } } } }
+    post:
+      summary: Request Cloudflare confirmation for a Kitsos-verified forwarding address (via Verify broker)
+      description: >
+        Requests or syncs Cloudflare Email Routing verification through `apps/verify`.
+        If the address is not yet confirmed on the default Cloudflare shard, Cloudflare
+        emails a confirmation link directly to forwardTo. No Cloudflare account is required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [forwardTo]
+              properties:
+                forwardTo: { type: string, format: email, maxLength: 90 }
+      responses:
+        "200":
+          description: Destination already exists; returns its status
+          content: { application/json: { schema: { $ref: "#/components/schemas/HmeDestination" } } }
+        "201":
+          description: Cloudflare destination created; confirmation email sent if pending
+          content: { application/json: { schema: { $ref: "#/components/schemas/HmeDestination" } } }
+        "403": { description: Address has not been verified by the caller through Kitsos Verify, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: Cloudflare account destination limit reached, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "502": { description: Cloudflare destination request failed, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
+  /destinations/check:
+    post:
+      summary: Refresh one forwarding address's Cloudflare confirmation status
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [forwardTo]
+              properties:
+                forwardTo: { type: string, format: email, maxLength: 90 }
+      responses:
+        "200":
+          description: Current Cloudflare status (missing, pending, or verified)
+          content: { application/json: { schema: { $ref: "#/components/schemas/HmeDestination" } } }
+        "403": { description: Address has not been verified by the caller through Kitsos Verify, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "502": { description: Cloudflare destination status check failed, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }

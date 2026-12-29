@@ -1,21 +1,52 @@
 openapi: 3.0.3
 info:
-  title: Kitsos Mail API
+  title: Kitsos Mail API v2
+  version: "2.0.0"
   description: >
-    Email sending — manual or template-based (POST /send), plus
-    user-managed webhooks with dot-notation payload → template
-    variable mapping. Webhook triggers are public, gated by a
-    per-webhook secret header rather than @kitsos/auth. Send bodies are
-    limited to 4 MiB; metadata bodies to 64 KiB; webhook payloads to
-    256 KiB. POST /messages creates durable asynchronous jobs with a required
-    Idempotency-Key. Provider acceptance is distinct from confirmed delivery.
-    Legacy /send and /webhook remain synchronous.
-  version: "1.1.0"
+    Personal notification and programmable email automation platform for `@mail.kitsos.net`.
+    Accepts scoped `kitsos_...` API keys and 5-minute `keys-api` session API keys used
+    by `https://app.kitsos.net`. Outgoing customer traffic strictly targets
+    doubly-verified recipients (Kitsos Verify + centralized Cloudflare Email Routing Destination
+    Addresses managed by `apps/verify` via `VERIFY_DESTINATIONS`, supporting
+    `cloudflare_account_id` sharding) over Cloudflare Email Sending (`EMAIL.send`). System
+    transactional mail (`@notify.kitsos.net`) and legacy non-`@mail.kitsos.net` grants use Brevo.
+    Incoming `@mail.kitsos.net` mail arrives via `hide-my-email` apex catch-all delegation
+    (`MailInboundEntrypoint`), supporting header-only forwarding up to 25 MiB and MIME/rule
+    parsing up to 5 MiB (configurable via `MAX_INBOUND_PARSE_BYTES`), separated EU R2 storage,
+    and Queue-backed signed webhook delivery with Dead-Letter retry.
+  contact:
+    name: Kitsos
+    url: https://kitsos.net/contact
+    email: support@services.kitsos.net
+  termsOfService: https://kitsos.net/terms
+  license:
+    name: Proprietary
+    url: https://kitsos.net/terms
 servers:
   - url: https://mail.api.kitsos.net/v1
     description: Production
   - url: 'http://mail.api.kitsoswqtmo5yf4kztxamfecteijy7peudbbr3dcstngjimfhvl5rnyd.onion/v1'
     description: TOR
+externalDocs:
+  description: Kitsos API documentation
+  url: https://docs.api.kitsos.net/mail
+tags:
+  - name: Default
+    description: Service health.
+  - name: Sending
+    description: Immediate or scheduled customer notification sending and send history.
+  - name: Addresses & Destinations
+    description: Programmable @mail.kitsos.net addresses, disposable kill-switches, and double verification.
+  - name: Rules
+    description: Incoming ordered rule chains, simulation, and JSON import/export.
+  - name: Inbox
+    description: Escaped plain-text message viewer, sandboxed raw .eml, and signed EU R2 attachments.
+  - name: Automation
+    description: Templates, webhooks, atomic counters, scheduled deliveries, Action-Links, and heartbeats.
+  - name: Settings & Audit
+    description: Failure notification settings, daily digest UTC schedule, HMAC secret rotation, and audit log.
+  - name: Abuse
+    description: Unauthenticated abuse reporting and 3-step email-owner self-removal portal.
 
 components:
   parameters:
@@ -31,63 +62,255 @@ components:
     apiKey:
       type: http
       scheme: bearer
-      description: kitsos_... API key or Clerk session with a policy granting mail:send or mail:manage. Webhook creation and modification require both.
+      description: kitsos_... API key or short-lived keys-api session API key with appropriate Mail scopes.
     webhookSecret:
       type: apiKey
       in: header
       name: X-Webhook-Secret
-      description: Per-webhook secret, returned once at webhook creation.
+      description: Per-webhook secret returned once on webhook creation.
+    heartbeatSecret:
+      type: apiKey
+      in: header
+      name: X-Heartbeat-Secret
+      description: Per-heartbeat secret returned once on heartbeat creation.
+    ownerSession:
+      type: apiKey
+      in: header
+      name: X-Owner-Session
+      description: Short-lived token returned after OTP verification in POST /abuse/owner-confirm.
   schemas:
-    MessageInput:
+    Error:
       type: object
-      required: [from, to, subject]
+      required: [error]
       properties:
-        from: { type: string, format: email, maxLength: 320 }
-        to: { type: array, minItems: 1, maxItems: 50, items: { type: string, format: email } }
-        subject: { type: string, minLength: 1, maxLength: 998 }
-        template: { type: string, maxLength: 100 }
-        data: { type: object, maxProperties: 200, additionalProperties: { type: string, maxLength: 65536 } }
-        html: { type: string, maxLength: 3145728 }
-        text: { type: string, maxLength: 3145728 }
-      description: >
-        Requires a template or nonempty html/text. A template replaces html;
-        explicit text is preserved. Every declared variable and HTML placeholder
-        requires a nonblank string. Sender must be verified. Duplicate recipients
-        are normalized and deduplicated. Rendered serialized payload is limited to 4 MiB.
-    Message:
+        error: { type: string }
+        message: { type: string }
+        detail: { type: string }
+    MailAddress:
+      type: object
+      required: [id, local_part, domain, email, status, is_disposable, emails_received, emails_sent, created_at]
+      properties:
+        id: { type: string }
+        local_part: { type: string }
+        domain: { type: string, enum: [mail.kitsos.net] }
+        email: { type: string, format: email }
+        label: { type: string, nullable: true }
+        status: { type: string, enum: [active, paused, killed, expired] }
+        is_disposable: { type: boolean }
+        expires_at: { type: integer, nullable: true }
+        emails_received: { type: integer }
+        emails_sent: { type: integer }
+        last_received_at: { type: integer, nullable: true }
+        last_sent_at: { type: integer, nullable: true }
+        created_at: { type: integer }
+    DestinationStatus:
+      type: object
+      required: [resourceId, email, verifyVerified, cloudflareAccountId, cloudflareStatus, doublyVerified]
+      properties:
+        id: { type: string, nullable: true }
+        resourceId: { type: string }
+        email: { type: string, format: email }
+        verifyVerified: { type: boolean }
+        cloudflareAccountId: { type: string }
+        cloudflareStatus: { type: string, enum: [missing, pending, verified, revoked] }
+        doublyVerified: { type: boolean }
+        verifiedAt: { type: integer, nullable: true }
+        lastCheckedAt: { type: integer, nullable: true }
+    RuleCondition:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum:
+            - regex
+            - sender_allowlist
+            - sender_blocklist
+            - auth_results
+            - time_window
+            - max_size_bytes
+            - has_attachment
+            - has_calendar
+        field: { type: string, enum: [subject, from, to, subaddress, text, payload_json] }
+        pattern: { type: string, maxLength: 256 }
+        flags: { type: string, maxLength: 8 }
+        negate: { type: boolean }
+        entries: { type: array, maxItems: 100, items: { type: string, maxLength: 320 } }
+        requireSpfPass: { type: boolean }
+        requireDkimPass: { type: boolean }
+        requireDmarcPass: { type: boolean }
+        requireAnySpfOrDkimPass: { type: boolean }
+        timezone: { type: string, maxLength: 100 }
+        daysOfWeek: { type: array, items: { type: integer, minimum: 0, maximum: 6 } }
+        startTime: { type: string, example: "08:00" }
+        endTime: { type: string, example: "20:00" }
+        maxBytes: { type: integer, minimum: 1, maximum: 26214400 }
+        expected: { type: boolean }
+    RuleAction:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [forward, webhook, drop, store, digest, ping_heartbeat]
+        toAddress: { type: string, format: email }
+        url: { type: string, format: uri, maxLength: 2048 }
+        method: { type: string, enum: [GET, POST, PUT], default: POST }
+        headers: { type: object, additionalProperties: { type: string } }
+        queryMapping: { type: object, additionalProperties: { type: string } }
+        bodyMapping: { type: object, additionalProperties: { type: string } }
+        includeRawFields: { type: boolean, default: true }
+        reason: { type: string, maxLength: 200 }
+        heartbeatId: { type: string }
+        conditions:
+          type: array
+          maxItems: 20
+          items: { $ref: '#/components/schemas/RuleCondition' }
+    ExtractionRule:
+      type: object
+      required: [name, source, pattern]
+      properties:
+        name: { type: string, pattern: '^[a-zA-Z][a-zA-Z0-9_]{0,63}$' }
+        source: { type: string, enum: [subject, text, from, subaddress] }
+        pattern: { type: string, maxLength: 256 }
+        flags: { type: string, maxLength: 8 }
+        group: { type: integer, minimum: 0, maximum: 12, default: 1 }
+    QuietHoursConfig:
+      type: object
+      required: [timezone, startTime, endTime]
+      properties:
+        enabled: { type: boolean, default: true }
+        timezone: { type: string, maxLength: 100 }
+        startTime: { type: string, example: "22:00" }
+        endTime: { type: string, example: "07:00" }
+        priorityBypassPattern: { type: string, maxLength: 256 }
+        priorityBypassFlags: { type: string, maxLength: 8 }
+    MailRule:
+      type: object
+      required: [name, actions]
+      properties:
+        id: { type: string }
+        userId: { type: string }
+        addressId: { type: string, nullable: true }
+        name: { type: string, maxLength: 120 }
+        priority: { type: integer, minimum: 0, maximum: 10000, default: 100 }
+        enabled: { type: boolean, default: true }
+        stopProcessing: { type: boolean, default: false }
+        subaddressMode: { type: string, enum: [any, exact, regex], default: any }
+        subaddressPattern: { type: string, nullable: true, maxLength: 256 }
+        conditions: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/RuleCondition' } }
+        actions: { type: array, minItems: 1, maxItems: 20, items: { $ref: '#/components/schemas/RuleAction' } }
+        extractions: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/ExtractionRule' } }
+        quietHours: { $ref: '#/components/schemas/QuietHoursConfig', nullable: true }
+        createdAt: { type: integer }
+        updatedAt: { type: integer }
+    RuleSimulationResponse:
       type: object
       properties:
-        id: { type: string, format: uuid }
-        status: { type: string, enum: [queued, sending, accepted, delivered, failed, unknown] }
-        attempts: { type: integer }
-        retries: { type: integer, maximum: 1 }
-        recipientCount: { type: integer }
-        provider: { type: string, enum: [brevo] }
-        providerMessageId: { type: string, nullable: true }
-        error: { type: string, nullable: true }
-        createdAt: { type: integer, description: Unix seconds }
-        updatedAt: { type: integer, description: Unix seconds }
-        expiresAt: { type: integer, description: Unix seconds, seven days after creation }
-        nextAttemptAt: { type: integer, nullable: true }
-        retryable: { type: boolean }
-      description: >
-        accepted means provider acceptance only. delivered requires a delivery
-        callback for every recipient. failed can include partial recipient
-        failure; query /deliveries for details. unknown means submission may have
-        succeeded; automatic and manual retries are blocked after the safe window.
-    Delivery:
+        dryRun: { type: boolean }
+        addressId: { type: string }
+        subaddressTag: { type: string, nullable: true }
+        matchedRules:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              name: { type: string }
+        extracted: { type: object, additionalProperties: { type: string } }
+        plannedActions: { type: array, items: { type: object } }
+        dropped: { type: boolean }
+        dropReason: { type: string, nullable: true }
+        trace: { type: array, items: { type: object } }
+    ParsedCalendar:
       type: object
       properties:
-        recipient: { type: string, format: email }
-        status: { type: string, enum: [pending, deferred, delivered, failed] }
-        eventAt: { type: integer, description: Provider event time in Unix seconds; 0 until first callback }
+        method: { type: string, nullable: true }
+        events:
+          type: array
+          items:
+            type: object
+            properties:
+              uid: { type: string }
+              summary: { type: string }
+              dtstart: { type: string }
+              dtend: { type: string }
+              location: { type: string }
+              organizer: { type: string }
+              status: { type: string }
+              description: { type: string }
+    StoredAttachment:
+      type: object
+      properties:
+        id: { type: string }
+        filename: { type: string }
+        contentType: { type: string }
+        sizeBytes: { type: integer }
+        sha256: { type: string }
+        isCalendar: { type: boolean }
+        calendar: { $ref: '#/components/schemas/ParsedCalendar', nullable: true }
+        downloadUrl: { type: string, format: uri }
+        downloadExpiresAt: { type: integer }
+    StoredMessageSummary:
+      type: object
+      properties:
+        id: { type: string }
+        address_id: { type: string }
+        recipient_address: { type: string }
+        subaddress_tag: { type: string, nullable: true }
+        sender_address: { type: string }
+        header_from: { type: string, nullable: true }
+        subject: { type: string }
+        snippet: { type: string }
+        size_bytes: { type: integer }
+        spf_result: { type: string }
+        dkim_result: { type: string }
+        dmarc_result: { type: string }
+        authenticated_domain: { type: string, nullable: true }
+        matched_rule_id: { type: string, nullable: true }
+        matched_rule_name: { type: string, nullable: true }
+        has_attachments: { type: boolean }
+        has_calendar: { type: boolean }
+        calendar_summary: { type: array, nullable: true, items: { $ref: '#/components/schemas/ParsedCalendar' } }
+        created_at: { type: integer }
+        expires_at: { type: integer }
+    StoredMessageDetail:
+      allOf:
+        - { $ref: '#/components/schemas/StoredMessageSummary' }
+        - type: object
+          properties:
+            plainText: { type: string }
+            attachments: { type: array, items: { $ref: '#/components/schemas/StoredAttachment' } }
+    InboxListResponse:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/StoredMessageSummary' } }
+        storageUsedBytes: { type: integer }
+        storageLimitBytes: { type: integer }
+        retentionDays: { type: integer }
     Template:
       type: object
       properties:
         id: { type: string }
         name: { type: string, maxLength: 100 }
-        url: { type: string, format: uri, maxLength: 2048, description: "Public HTTPS HTML URL, fetched with a 5-second timeout and 3 MiB limit, no redirects, cached 1h" }
-        variables: { type: array, maxItems: 100, items: { type: string, maxLength: 100 } }
+        url: { type: string, format: uri, maxLength: 2048 }
+        variables: { type: array, items: { type: string } }
+        created_at: { type: integer, nullable: true }
+    ActionLinkSpec:
+      type: object
+      required: [label, action]
+      properties:
+        label: { type: string, maxLength: 80 }
+        action: { type: string, maxLength: 80 }
+        callbackUrl: { type: string, format: uri, maxLength: 2048 }
+    EscalationConfig:
+      type: object
+      required: [timeoutMinutes]
+      properties:
+        timeoutMinutes: { type: integer, minimum: 1, maximum: 10080 }
+        fallbackToAddresses: { type: array, maxItems: 20, items: { type: string, format: email } }
+        fallbackWebhookUrl: { type: string, format: uri, maxLength: 2048 }
+        subject: { type: string, maxLength: 998 }
     Webhook:
       type: object
       properties:
@@ -97,151 +320,140 @@ components:
         from_address: { type: string }
         to_addresses: { type: array, items: { type: string } }
         mapping: { type: object, additionalProperties: { type: string } }
-    Error:
+        webhook_type: { type: string, enum: [instant, counter, scheduled] }
+        subject_template: { type: string, nullable: true }
+        text_template: { type: string, nullable: true }
+        counter_threshold: { type: integer, nullable: true }
+        schedule_delay_seconds: { type: integer, nullable: true }
+        enabled: { type: boolean }
+        created_at: { type: integer }
+    MailSchedule:
       type: object
       properties:
-        error: { type: string }
-        message: { type: string, description: Present for errors such as an expired API key. }
+        id: { type: string }
+        webhook_id: { type: string, nullable: true }
+        from_address: { type: string }
+        to_addresses_json: { type: array, items: { type: string } }
+        subject: { type: string }
+        scheduled_for: { type: integer }
+        status: { type: string }
+        error_code: { type: string, nullable: true }
+        created_at: { type: integer }
+        executed_at: { type: integer, nullable: true }
+        cancelled_at: { type: integer, nullable: true }
+    SendHistoryItem:
+      type: object
+      properties:
+        id: { type: string }
+        source_type: { type: string }
+        source_id: { type: string, nullable: true }
+        transport: { type: string, nullable: true }
+        from_address: { type: string }
+        to_addresses_json: { type: array, items: { type: string } }
+        recipient_count: { type: integer }
+        subject: { type: string }
+        template_id: { type: string, nullable: true }
+        status: { type: string, enum: [queued, sent, failed, suppressed] }
+        error_code: { type: string, nullable: true }
+        error_detail: { type: string, nullable: true }
+        created_at: { type: integer }
+        expires_at: { type: integer, nullable: true }
+    WebhookDelivery:
+      type: object
+      properties:
+        id: { type: string }
+        rule_id: { type: string, nullable: true }
+        message_id: { type: string, nullable: true }
+        event_type: { type: string }
+        target_url: { type: string }
+        http_method: { type: string }
+        status: { type: string }
+        attempt_count: { type: integer }
+        max_attempts: { type: integer }
+        last_status_code: { type: integer, nullable: true }
+        last_error: { type: string, nullable: true }
+        next_retry_at: { type: integer, nullable: true }
+        delivered_at: { type: integer, nullable: true }
+        created_at: { type: integer }
+    Heartbeat:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        expected_interval_seconds: { type: integer }
+        grace_seconds: { type: integer }
+        from_address: { type: string }
+        alert_to_addresses: { type: array, items: { type: string } }
+        alert_webhook_url: { type: string, nullable: true }
+        status: { type: string, enum: [armed, healthy, alerted, paused] }
+        last_ping_at: { type: integer, nullable: true }
+        next_deadline_at: { type: integer, nullable: true }
+        last_alerted_at: { type: integer, nullable: true }
+        created_at: { type: integer }
+    MailUserSettings:
+      type: object
+      properties:
+        userId: { type: string }
+        cloudflareAccountId: { type: string }
+        failureAction: { type: string, enum: [none, email, webhook, both] }
+        failureEmail: { type: string, nullable: true }
+        failureWebhookUrl: { type: string, nullable: true }
+        digestHourUtc: { type: integer, minimum: 0, maximum: 23 }
+        digestToEmail: { type: string, nullable: true }
+        storageUsedBytes: { type: integer }
+        createdAt: { type: integer }
+        updatedAt: { type: integer }
+    MailAuditEntry:
+      type: object
+      properties:
+        id: { type: string }
+        created_at: { type: integer }
+        event_name: { type: string }
+        event_category: { type: string }
+        auth_method: { type: string, nullable: true }
+        credential_type: { type: string, nullable: true }
+        resource_type: { type: string, nullable: true }
+        resource_id: { type: string, nullable: true }
+        outcome: { type: string }
+        reason_code: { type: string, nullable: true }
+        changed_fields: { type: string, nullable: true }
+        trace_id: { type: string, nullable: true }
+    OwnerConfirmResponse:
+      type: object
+      properties:
+        verified: { type: boolean }
+        email: { type: string }
+        ownerSessionToken: { type: string }
+        expiresInSeconds: { type: integer }
+        registrations:
+          type: array
+          items:
+            type: object
+            properties:
+              accountLabel: { type: string }
+              isCallerAccount: { type: boolean }
+              hasVerifyGrant: { type: boolean }
+              mailDestinationCount: { type: integer }
+              hmeAliasCount: { type: integer }
 
 paths:
-  /messages:
-    post:
-      summary: Queue a message durably (mail:send)
-      security: [{ apiKey: [] }]
-      description: >
-        Reserves the shared daily recipient quota atomically once. An identical
-        normalized request with the same key returns the existing job for its
-        seven-day retention period; a different body returns 409. Retries do not
-        consume additional recipient quota. Templates are frozen at creation.
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          required: true
-          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[!-~]+$' }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/MessageInput' }
-      responses:
-        '202':
-          description: Durable job created, not yet sent
-          headers:
-            Location: { schema: { type: string } }
-            Idempotency-Replayed: { schema: { type: string, enum: ['false'] } }
-          content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } }
-        '200':
-          description: Existing job returned without sending again
-          headers:
-            Idempotency-Replayed: { schema: { type: string, enum: ['true'] } }
-          content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } }
-        '400': { description: Invalid body/key or missing template variables }
-        '401': { description: Authentication required }
-        '403': { description: Missing scope or sender grant }
-        '404': { description: Template not owned or not found }
-        '409': { description: Idempotency key reused with a different body }
-        '413': { description: Request or rendered message exceeds 4 MiB }
-        '429': { description: Rate limit, daily quota, 1000 stored jobs or 16 MiB retained payload budget exceeded }
-        '502': { description: Template source unavailable }
-    get:
-      summary: List own jobs, including dead letters (mail:read)
-      security: [{ apiKey: [] }]
-      parameters:
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
-        - { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 100000, default: 0 } }
-        - { name: status, in: query, schema: { type: string, enum: [queued, sending, accepted, delivered, failed, unknown] } }
-      responses:
-        '200':
-          description: Jobs ordered by creation descending, then ID
-          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Message' } } } }
-        '400': { description: Invalid pagination or status }
-        '401': { description: Authentication required }
-        '403': { description: Missing read scope }
-  /messages/{id}:
-    get:
-      summary: Read an own message status (mail:read)
-      security: [{ apiKey: [] }]
-      parameters:
-        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
-      responses:
-        '200':
-          description: Current status without subject or body
-          content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } }
-        '401': { description: Authentication required }
-        '403': { description: Missing read scope }
-        '404': { description: Job not owned or not found }
-  /messages/{id}/retry:
-    post:
-      summary: Retry a definitively rejected own job once (mail:send)
-      security: [{ apiKey: [] }]
-      description: >
-        Rechecks sender ownership. Only a failed, unambiguous job with retained
-        payload and no provider delivery events is eligible. One manual retry
-        cycle, maximum ten provider attempts in total. Accepted, delivered,
-        unknown and partially delivered messages cannot be resent.
-      parameters:
-        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
-      responses:
-        '202':
-          description: Job requeued
-          content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } }
-        '401': { description: Authentication required }
-        '403': { description: Missing send scope or sender grant }
-        '404': { description: Job not owned or not found }
-        '409': { description: Job is not safely retryable }
-  /deliveries:
-    get:
-      summary: Read recipient delivery status for an own message (mail:read)
-      security: [{ apiKey: [] }]
-      parameters:
-        - { name: messageId, in: query, required: true, schema: { type: string, format: uuid } }
-      responses:
-        '200':
-          description: Up to 50 recipient results
-          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Delivery' } } } }
-        '400': { description: Missing messageId }
-        '401': { description: Authentication required }
-        '403': { description: Missing read scope }
-        '404': { description: Job not owned or not found }
-  /provider-webhooks/brevo:
-    post:
-      summary: Provider delivery callback (separate operator-managed secret)
-      description: >
-        Configure Brevo's X-Webhook-Secret with BREVO_WEBHOOK_SECRET (32+ random
-        characters). Accepts single transactional events, at most 64 KiB.
-        Matches job tag or provider message-id and an existing recipient.
-        Duplicate and late nonterminal callbacks do not regress terminal states.
-        Open/click events are ignored. This is not a user-configurable callback URL.
-      security: [{ webhookSecret: [] }]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [event, email, ts_event, message-id]
-              properties:
-                event: { type: string }
-                email: { type: string, format: email }
-                ts_event: { type: integer }
-                message-id: { type: string, maxLength: 500 }
-                tags: { type: array, items: { type: string } }
-      responses:
-        '204': { description: Applied, duplicate, unrelated or ignored tracking event }
-        '400': { description: Malformed event }
-        '401': { description: Wrong callback secret }
-        '413': { description: Callback exceeds 64 KiB }
-        '503': { description: Callback secret has not been configured }
   /health:
     get:
+      tags: [Default]
       summary: Health check
+      security: []
       responses:
         "200": { description: OK }
 
   /send:
     post:
-      summary: Send an email, manually or via a saved template
+      tags: [Sending]
+      summary: Send email (immediate or scheduled, with Idempotency-Key & optional Action-Links)
       security: [{ apiKey: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          schema: { type: string, minLength: 1, maxLength: 128 }
       requestBody:
         required: true
         content:
@@ -250,54 +462,64 @@ paths:
               type: object
               required: [from, to, subject]
               properties:
-                from: { type: string, format: email, maxLength: 320, description: "Must be an explicitly verified email_address or an address at an exactly matching verified zone owned by this user" }
-                to: { type: array, minItems: 1, maxItems: 50, items: { type: string, format: email, maxLength: 320 } }
+                from: { type: string, format: email }
+                to: { type: array, minItems: 1, maxItems: 50, items: { type: string, format: email } }
                 subject: { type: string, maxLength: 998 }
-                template: { type: string, maxLength: 100, description: "Template id; replaces html, preserves explicit text. Declared variables and placeholders must have nonblank values." }
-                data: { type: object, maxProperties: 200, additionalProperties: { type: string, maxLength: 65536 } }
-                html: { type: string, maxLength: 3145728 }
-                text: { type: string, maxLength: 3145728 }
-      responses:
-        "200": { description: Accepted by provider; response remains sent=true for compatibility }
-        "400": { description: Invalid body or missing template variables }
-        "403":
-          description: from address not granted
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        "429":
-          description: Rate or shared daily recipient limit exceeded
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-
-  /webhook/{webhookId}:
-    post:
-      summary: Trigger a webhook — renders its template with the mapped payload and sends
-      security: [{ webhookSecret: [] }]
-      parameters:
-        - { name: webhookId, in: path, required: true, schema: { type: string } }
-      requestBody:
-        description: Arbitrary JSON payload, resolved against the webhook's dot-notation mapping
-        content:
-          application/json:
-            schema: { type: object }
+                template: { type: string }
+                data: { type: object, additionalProperties: { type: string } }
+                html: { type: string }
+                text: { type: string }
+                scheduleDelaySeconds: { type: integer, minimum: 1, maximum: 2592000 }
+                scheduledFor: { type: integer }
+                actionLinks: { type: array, maxItems: 5, items: { $ref: '#/components/schemas/ActionLinkSpec' } }
+                escalation: { $ref: '#/components/schemas/EscalationConfig' }
       responses:
         "200": { description: Sent }
-        "401":
-          description: Missing or invalid X-Webhook-Secret
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        "429":
-          description: Daily email limit exceeded for this webhook's owner
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        "202": { description: Scheduled via MailSchedulerDO }
+        "403": { description: Sender or recipient not doubly verified, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: Idempotency-Key payload conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: Daily limit exceeded, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
-  /templates:
+  /history:
     get:
-      summary: List your own templates
+      tags: [Sending]
+      summary: List outgoing send history (`mail:inbox:read`)
       security: [{ apiKey: [] }]
       parameters:
         - { $ref: '#/components/parameters/PageLimit' }
         - { $ref: '#/components/parameters/PageOffset' }
+        - name: status
+          in: query
+          schema: { type: string, enum: [queued, sent, failed, suppressed] }
       responses:
-        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Template' } } } } }
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/SendHistoryItem' } } } }
+
+  /history/{historyId}:
+    get:
+      tags: [Sending]
+      summary: Get send history item (`mail:inbox:read`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: historyId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/SendHistoryItem' } } }
+
+  /destinations:
+    get:
+      tags: [Addresses & Destinations]
+      summary: List Kitsos Verify destinations and centralized Cloudflare double-verification status (`mail:rules:read`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/DestinationStatus' } } } }
     post:
-      summary: Create a template
+      tags: [Addresses & Destinations]
+      summary: Start Cloudflare Destination Address confirmation for a Verify-granted email (`mail:rules:write`)
       security: [{ apiKey: [] }]
       requestBody:
         required: true
@@ -305,108 +527,677 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, url, variables]
-              properties:
-                name: { type: string, maxLength: 100 }
-                url: { type: string, format: uri, maxLength: 2048 }
-                variables: { type: array, maxItems: 100, items: { type: string, maxLength: 100 } }
+              required: [email]
+              properties: { email: { type: string, format: email } }
       responses:
-        "201": { description: Created }
-        "429": { description: Stored-template or hard creation-churn limit exceeded }
+        "200": { description: Destination already synced }
+        "201": { description: Confirmation email dispatched }
+        "403": { description: Email not verified in Kitsos Verify, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: Cloudflare account destination limit (200) reached, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
-  /templates/{templateId}:
-    patch:
-      summary: Update a template's URL or variables (invalidates the 1h HTML cache)
+  /destinations/check:
+    post:
+      tags: [Addresses & Destinations]
+      summary: Poll and sync Cloudflare Destination Address verification status (`mail:rules:read`)
       security: [{ apiKey: [] }]
-      parameters:
-        - { name: templateId, in: path, required: true, schema: { type: string } }
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               type: object
-              properties:
-                url: { type: string, format: uri, maxLength: 2048 }
-                variables: { type: array, maxItems: 100, items: { type: string, maxLength: 100 } }
+              required: [email]
+              properties: { email: { type: string, format: email } }
       responses:
-        "204": { description: No Content }
+        "200": { description: OK }
+        "403": { description: Email not verified in Kitsos Verify }
+
+  /destinations/{destinationId}:
     delete:
-      summary: Delete a template
+      tags: [Addresses & Destinations]
+      summary: Remove destination binding and unused Cloudflare destination via Verify (`mail:rules:write`)
       security: [{ apiKey: [] }]
       parameters:
-        - { name: templateId, in: path, required: true, schema: { type: string } }
+        - { name: destinationId, in: path, required: true, schema: { type: string } }
       responses:
         "204": { description: No Content }
+        "409": { description: Destination still referenced by active webhook, rule, or heartbeat, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
-  /webhooks:
+  /addresses:
     get:
-      summary: List your own webhooks (secret never included)
+      tags: [Addresses & Destinations]
+      summary: List own @mail.kitsos.net addresses (`mail:rules:read`)
       security: [{ apiKey: [] }]
-      parameters:
-        - { $ref: '#/components/parameters/PageLimit' }
-        - { $ref: '#/components/parameters/PageOffset' }
       responses:
-        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Webhook' } } } } }
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/MailAddress' } } } }
     post:
-      summary: Create a webhook (returns the secret once)
+      tags: [Addresses & Destinations]
+      summary: Create regular or disposable @mail.kitsos.net address (`mail:rules:write`)
       security: [{ apiKey: [] }]
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
               type: object
-              required: [name, templateId, fromAddress, toAddresses, mapping]
               properties:
-                name: { type: string, maxLength: 100 }
-                templateId: { type: string, maxLength: 100 }
-                fromAddress: { type: string, format: email, maxLength: 320, description: "Must be an explicitly verified email_address or an address at an exactly matching verified zone" }
-                toAddresses: { type: array, minItems: 1, maxItems: 50, items: { type: string, format: email, maxLength: 320 } }
-                mapping: { type: object, maxProperties: 200, additionalProperties: { type: string, maxLength: 500 }, description: "{templateVar: 'dot.path.in.payload'}" }
+                localPart: { type: string, maxLength: 64 }
+                label: { type: string, maxLength: 200 }
+                isDisposable: { type: boolean, default: false }
+                expiresInSeconds: { type: integer, minimum: 60, maximum: 31536000 }
       responses:
         "201":
           description: Created
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  id: { type: string }
-                  secret: { type: string, description: "shown only here" }
-                  url: { type: string }
-        "403":
-          description: fromAddress not granted
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        "429": { description: Stored-webhook or hard creation-churn limit exceeded }
+          content: { application/json: { schema: { $ref: '#/components/schemas/MailAddress' } } }
+        "429": { description: Address quota exceeded }
 
-  /webhooks/{webhookId}:
+  /addresses/{addressId}:
     patch:
-      summary: Update a webhook's template, addresses, or mapping; ownership and sender grant are revalidated
+      tags: [Addresses & Destinations]
+      summary: Update label, pause/resume status, or expiry (`mail:rules:write`)
       security: [{ apiKey: [] }]
       parameters:
-        - { name: webhookId, in: path, required: true, schema: { type: string } }
+        - { name: addressId, in: path, required: true, schema: { type: string } }
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               type: object
               properties:
-                templateId: { type: string, maxLength: 100 }
-                fromAddress: { type: string, format: email, maxLength: 320 }
-                toAddresses: { type: array, minItems: 1, maxItems: 50, items: { type: string, format: email, maxLength: 320 } }
-                mapping: { type: object, maxProperties: 200, additionalProperties: { type: string, maxLength: 500 } }
+                label: { type: string, nullable: true, maxLength: 200 }
+                status: { type: string, enum: [active, paused] }
+                expiresAt: { type: integer, nullable: true }
       responses:
-        "204": { description: No Content }
-        "403":
-          description: New fromAddress is not currently granted
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        "404":
-          description: Webhook or caller-owned template not found
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        "204": { description: Updated }
     delete:
-      summary: Delete a webhook
+      tags: [Addresses & Destinations]
+      summary: Delete address (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: addressId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /addresses/{addressId}/kill:
+    post:
+      tags: [Addresses & Destinations]
+      summary: Permanent one-click Kill-Switch for compromised or disposable address (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: addressId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Killed permanently }
+
+  /rules:
+    get:
+      tags: [Rules]
+      summary: List incoming rule chains ordered by priority (`mail:rules:read`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/MailRule' } } } }
+    post:
+      tags: [Rules]
+      summary: Create incoming rule chain (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MailRule' } } }
+      responses:
+        "201":
+          description: Created
+          content: { application/json: { schema: { $ref: '#/components/schemas/MailRule' } } }
+
+  /rules/{ruleId}:
+    patch:
+      tags: [Rules]
+      summary: Update incoming rule (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: ruleId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MailRule' } } }
+      responses:
+        "204": { description: Updated }
+    delete:
+      tags: [Rules]
+      summary: Delete incoming rule (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: ruleId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /rules/simulate:
+    post:
+      tags: [Rules]
+      summary: Dry-run rule simulator (zero side effects) (`mail:rules:read`)
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from, to]
+              properties:
+                from: { type: string, format: email }
+                to: { type: string, format: email }
+                addressId: { type: string }
+                subject: { type: string }
+                text: { type: string }
+                hasAttachment: { type: boolean }
+                hasCalendar: { type: boolean }
+                spf: { type: string }
+                dkim: { type: string }
+                dmarc: { type: string }
+      responses:
+        "200":
+          description: Simulation trace and extracted fields
+          content: { application/json: { schema: { $ref: '#/components/schemas/RuleSimulationResponse' } } }
+
+  /rules/export:
+    get:
+      tags: [Rules]
+      summary: Export rules as portable JSON bundle (`mail:rules:read`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200": { description: JSON rule bundle }
+
+  /rules/import:
+    post:
+      tags: [Rules]
+      summary: Import JSON rule bundle (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rules]
+              properties:
+                version: { type: string, enum: [kitsos-mail-rules-v2] }
+                replaceExisting: { type: boolean, default: false }
+                addressId: { type: string, nullable: true }
+                rules: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/MailRule' } }
+      responses:
+        "201": { description: Imported }
+
+  /inbox:
+    get:
+      tags: [Inbox]
+      summary: List & search stored incoming mail metadata in D1 (`mail:inbox:read`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { $ref: '#/components/parameters/PageOffset' }
+        - name: addressId
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: hasAttachments
+          in: query
+          schema: { type: boolean }
+        - name: hasCalendar
+          in: query
+          schema: { type: boolean }
+        - name: spf
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated metadata and storage quota summary
+          content: { application/json: { schema: { $ref: '#/components/schemas/InboxListResponse' } } }
+
+  /inbox/{messageId}:
+    get:
+      tags: [Inbox]
+      summary: Fetch plain-text message body from EU R2 + .ics summary + signed attachment links (`mail:inbox:read`)
+      description: Never returns untrusted HTML content.
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: messageId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Plain-text message detail
+          content: { application/json: { schema: { $ref: '#/components/schemas/StoredMessageDetail' } } }
+    delete:
+      tags: [Inbox]
+      summary: Delete stored message and R2 objects (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: messageId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /inbox/{messageId}/raw:
+    get:
+      tags: [Inbox]
+      summary: Download sandboxed raw .eml from EU R2 (`mail:inbox:read`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: messageId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: RFC 5322 raw email download
+          content: { message/rfc822: { schema: { type: string, format: binary } } }
+
+  /attachments/{attachmentId}/download:
+    get:
+      tags: [Inbox]
+      summary: Download separated R2 attachment via short-lived HMAC signature
+      security: []
+      parameters:
+        - { name: attachmentId, in: path, required: true, schema: { type: string } }
+        - { name: expires, in: query, required: true, schema: { type: integer } }
+        - { name: sig, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Sandboxed attachment download }
+        "401": { description: Invalid or expired HMAC signature }
+
+  /dead-letters:
+    get:
+      tags: [Settings & Audit]
+      summary: List outbound webhook deliveries and dead-letter queue (`mail:rules:read`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/PageLimit' }
+        - name: status
+          in: query
+          schema: { type: string, enum: [dead_letter, all, pending, delivered, failed] }
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/WebhookDelivery' } } } }
+
+  /dead-letters/{deliveryId}/retry:
+    post:
+      tags: [Settings & Audit]
+      summary: Re-enqueue dead-lettered webhook delivery (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: deliveryId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Requeued }
+
+  /dead-letters/{deliveryId}:
+    delete:
+      tags: [Settings & Audit]
+      summary: Delete webhook delivery record (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: deliveryId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /templates:
+    get:
+      tags: [Automation]
+      summary: List templates (`mail:read`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Template' } } } }
+    post:
+      tags: [Automation]
+      summary: Create URL-based HTML template (`mail:manage`)
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, url]
+              properties:
+                name: { type: string, maxLength: 100 }
+                url: { type: string, format: uri, maxLength: 2048 }
+                variables: { type: array, maxItems: 50, items: { type: string, maxLength: 100 } }
+      responses:
+        "201": { description: Created }
+
+  /templates/{templateId}:
+    patch:
+      tags: [Automation]
+      summary: Update template (`mail:manage`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: templateId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Updated }
+    delete:
+      tags: [Automation]
+      summary: Delete template (`mail:manage`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: templateId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /webhooks:
+    get:
+      tags: [Automation]
+      summary: List outgoing webhooks (`mail:read`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Webhook' } } } }
+    post:
+      tags: [Automation]
+      summary: Create instant, counter, or scheduled outgoing webhook (`mail:manage` + `mail:send`)
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, templateId, fromAddress, toAddresses]
+              properties:
+                name: { type: string, maxLength: 100 }
+                templateId: { type: string, maxLength: 100 }
+                fromAddress: { type: string, format: email }
+                toAddresses: { type: array, minItems: 1, maxItems: 50, items: { type: string, format: email } }
+                mapping: { type: object, additionalProperties: { type: string } }
+                webhookType: { type: string, enum: [instant, counter, scheduled], default: instant }
+                subjectTemplate: { type: string, maxLength: 998 }
+                textTemplate: { type: string, maxLength: 65536 }
+                counterThreshold: { type: integer, minimum: 1, maximum: 1000000 }
+                scheduleDelaySeconds: { type: integer, minimum: 1, maximum: 2592000 }
+                actionLinks: { type: array, maxItems: 5, items: { $ref: '#/components/schemas/ActionLinkSpec' } }
+                enabled: { type: boolean, default: true }
+      responses:
+        "201": { description: Created (secret returned once) }
+
+  /webhooks/{webhookId}:
+    patch:
+      tags: [Automation]
+      summary: Update webhook (`mail:manage` + `mail:send`)
       security: [{ apiKey: [] }]
       parameters:
         - { name: webhookId, in: path, required: true, schema: { type: string } }
       responses:
-        "204": { description: No Content }
+        "204": { description: Updated }
+    delete:
+      tags: [Automation]
+      summary: Delete webhook (`mail:manage`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: webhookId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /webhook/{webhookId}:
+    post:
+      tags: [Automation]
+      summary: Public webhook trigger (supports pre/post conditions, atomic DO counters, DO alarms, and Action-Links)
+      security: [{ webhookSecret: [] }]
+      parameters:
+        - { name: webhookId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Sent or counted/suppressed }
+        "202": { description: Scheduled via MailSchedulerDO }
+
+  /webhooks/{webhookId}/counter:
+    get:
+      tags: [Automation]
+      summary: Read current webhook counter
+      security: [{ webhookSecret: [] }, { apiKey: [] }]
+      parameters:
+        - { name: webhookId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Counter value }
+
+  /webhooks/{webhookId}/counter/reset:
+    post:
+      tags: [Automation]
+      summary: Reset webhook counter atomically to 0
+      security: [{ webhookSecret: [] }, { apiKey: [] }]
+      parameters:
+        - { name: webhookId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Counter reset }
+
+  /webhooks/{webhookId}/counter/decrement:
+    post:
+      tags: [Automation]
+      summary: Decrement webhook counter atomically by 1 (floor 0)
+      security: [{ webhookSecret: [] }, { apiKey: [] }]
+      parameters:
+        - { name: webhookId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Counter decremented }
+
+  /schedules:
+    get:
+      tags: [Automation]
+      summary: List scheduled outgoing emails (`mail:read`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/MailSchedule' } } } }
+
+  /schedules/{scheduleId}/cancel:
+    post:
+      tags: [Automation]
+      summary: Cancel scheduled outgoing email before execution
+      security: [{ webhookSecret: [] }, { apiKey: [] }]
+      parameters:
+        - { name: scheduleId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Cancelled }
+
+  /action/{token}:
+    get:
+      tags: [Automation]
+      summary: Render scanner-safe Action-Link confirmation card (does not consume token)
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Confirmation HTML page }
+    post:
+      tags: [Automation]
+      summary: Execute single-use signed Action-Link, queue callback webhook, and acknowledge escalation
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Action executed }
+        "410": { description: Already used or expired }
+
+  /heartbeats:
+    get:
+      tags: [Automation]
+      summary: List Dead Man's Switch heartbeats (`mail:rules:read`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Heartbeat' } } } }
+    post:
+      tags: [Automation]
+      summary: Create heartbeat armed with MailSchedulerDO deadline (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, expectedIntervalSeconds, fromAddress, alertToAddresses]
+              properties:
+                name: { type: string, maxLength: 120 }
+                expectedIntervalSeconds: { type: integer, minimum: 60, maximum: 2592000 }
+                graceSeconds: { type: integer, minimum: 0, maximum: 86400, default: 300 }
+                fromAddress: { type: string, format: email }
+                alertToAddresses: { type: array, minItems: 1, maxItems: 20, items: { type: string, format: email } }
+                alertWebhookUrl: { type: string, format: uri, nullable: true }
+      responses:
+        "201": { description: Created }
+
+  /heartbeats/{heartbeatId}:
+    patch:
+      tags: [Automation]
+      summary: Update or pause/arm heartbeat (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: heartbeatId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Updated }
+    delete:
+      tags: [Automation]
+      summary: Delete heartbeat (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { name: heartbeatId, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+
+  /heartbeats/{heartbeatId}/ping:
+    post:
+      tags: [Automation]
+      summary: Public Dead Man's Switch ping endpoint resetting deadline timer
+      security: [{ heartbeatSecret: [] }]
+      parameters:
+        - { name: heartbeatId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Deadline extended }
+
+  /settings:
+    get:
+      tags: [Settings & Audit]
+      summary: Read user Mail settings (shard ID, failure notifications, digest UTC hour, R2 storage usage) (`mail:rules:read`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/MailUserSettings' } } }
+    patch:
+      tags: [Settings & Audit]
+      summary: Update failure notification targets & digest schedule (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                failureAction: { type: string, enum: [none, email, webhook, both] }
+                failureEmail: { type: string, format: email, nullable: true }
+                failureWebhookUrl: { type: string, format: uri, nullable: true }
+                digestHourUtc: { type: integer, minimum: 0, maximum: 23 }
+                digestToEmail: { type: string, format: email, nullable: true }
+      responses:
+        "200":
+          description: Updated
+          content: { application/json: { schema: { $ref: '#/components/schemas/MailUserSettings' } } }
+
+  /settings/rotate-signing-secret:
+    post:
+      tags: [Settings & Audit]
+      summary: Rotate per-user HMAC webhook & attachment signing secret (`mail:rules:write`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200": { description: New HMAC secret returned once }
+
+  /audit-log:
+    get:
+      tags: [Settings & Audit]
+      summary: Read per-user Mail audit-log entries (`mail:inbox:read`)
+      security: [{ apiKey: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { $ref: '#/components/parameters/PageOffset' }
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/MailAuditEntry' } } } }
+
+  /abuse/report:
+    post:
+      tags: [Abuse]
+      summary: Public abuse report endpoint with automated disposable triage and D1 rate limiting
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetType, targetValue, category, description]
+              properties:
+                targetType: { type: string, enum: [mail_address, dns_domain, email_sending, unauthorized_destination] }
+                targetValue: { type: string, minLength: 3, maxLength: 320 }
+                category: { type: string, enum: [spam, phishing, tos_violation, privacy_violation, illegal_content, unauthorized_verification, other] }
+                reporterEmail: { type: string, format: email }
+                description: { type: string, minLength: 10, maxLength: 4000 }
+                evidenceHeaders: { type: string, maxLength: 16384 }
+      responses:
+        "201": { description: Report accepted (uniform anti-enumeration response) }
+        "429": { description: Rate limit exceeded }
+
+  /abuse/owner-check:
+    post:
+      tags: [Abuse]
+      summary: Public Email-Owner flow step 1 — sends 6-digit OTP via abuse@notify.kitsos.net
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties: { email: { type: string, format: email } }
+      responses:
+        "200": { description: Challenge created uniformly }
+
+  /abuse/owner-confirm:
+    post:
+      tags: [Abuse]
+      summary: Public Email-Owner flow step 2 — verify OTP and inspect foreign account registrations
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challengeId, code]
+              properties:
+                challengeId: { type: string }
+                code: { type: string, pattern: '^\d{6}$' }
+      responses:
+        "200":
+          description: Masked account list and short-lived X-Owner-Session token
+          content: { application/json: { schema: { $ref: '#/components/schemas/OwnerConfirmResponse' } } }
+
+  /abuse/owner-remove:
+    post:
+      tags: [Abuse]
+      summary: Public Email-Owner flow step 3 — scrub verified email from foreign accounts
+      security: [{ ownerSession: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: { excludeCallerAccount: { type: boolean } }
+      responses:
+        "200": { description: Removed from affected accounts }
