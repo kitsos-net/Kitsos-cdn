@@ -129,7 +129,7 @@ components:
         appId: { type: string }
         limitType:
           type: string
-          enum: [emails_per_day, mail_templates, mail_webhooks, mail_addresses, mail_rules, mail_storage_mb, mail_retention_days, mail_heartbeats, emails_per_minute, hme_aliases, verified_resources, verification_attempts_per_day, api_keys, mcp_connections, dns_zones, dns_records_per_zone, dns_records_total, dnssec_zones, dmarc_domains, dmarc_reports_per_day, dmarc_rows_per_day, dmarc_ingest_mb_per_day, dmarc_messages_per_day, dmarc_history_days, dmarc_detail_days, dmarc_raw_retention_days, dmarc_alert_rules, dmarc_live_tests_per_day, event_history_days]
+          enum: [emails_per_day, mail_templates, mail_webhooks, mail_addresses, mail_rules, mail_storage_mb, mail_retention_days, mail_heartbeats, emails_per_minute, hme_aliases, verified_resources, verification_attempts_per_day, api_keys, mcp_connections, dns_zones, dns_records_per_zone, dns_records_total, dnssec_zones, dmarc_domains, dmarc_reports_per_day, dmarc_rows_per_day, dmarc_ingest_mb_per_day, dmarc_messages_per_day, dmarc_history_days, dmarc_detail_days, dmarc_raw_retention_days, dmarc_alert_rules, dmarc_live_tests_per_day, event_history_days, data_exports_per_23h]
         limitValue: { type: integer, minimum: 1 }
         currentValue: { type: integer, minimum: 0 }
         remaining: { type: integer, minimum: 0 }
@@ -173,6 +173,46 @@ components:
       properties:
         error: { type: string }
         message: { type: string }
+    DataExport:
+      type: object
+      required: [id, status, areas, includeRawMail, locale, formatVersion, createdAt, downloadCount, downloadable]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, running, ready, failed, expired] }
+        areas:
+          type: array
+          items: { type: string, enum: [account, keys, verify, hide-my-email, dns-hosting, dmarc, mail, notifications, audit, other] }
+        includeRawMail: { type: boolean }
+        locale: { type: string, enum: [en, de, el] }
+        formatVersion: { type: integer }
+        sizeBytes: { type: integer, nullable: true }
+        fileCount: { type: integer, nullable: true }
+        errorCode: { type: string, nullable: true }
+        createdAt: { type: integer }
+        startedAt: { type: integer, nullable: true }
+        completedAt: { type: integer, nullable: true }
+        expiresAt: { type: integer, nullable: true }
+        downloadCount: { type: integer }
+        downloadable: { type: boolean }
+    DataExportOverview:
+      type: object
+      required: [limit, windowSeconds, used, remaining, nextAvailableAt, activeExportId, items]
+      properties:
+        limit: { type: integer, description: Rolling 23-hour allowance (default 2, configurable via data_exports_per_23h). }
+        windowSeconds: { type: integer, enum: [82800] }
+        used: { type: integer, minimum: 0 }
+        remaining: { type: integer, minimum: 0 }
+        nextAvailableAt: { type: integer, nullable: true, description: Unix seconds when the next export becomes available if the rolling limit is exhausted. }
+        activeExportId: { type: string, nullable: true }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/DataExport' }
+    DataExportDownloadLink:
+      type: object
+      required: [url, expiresAt]
+      properties:
+        url: { type: string, format: uri }
+        expiresAt: { type: integer }
 
 security:
   - clerkSession: []
@@ -438,7 +478,7 @@ paths:
                 appId: { type: string, maxLength: 63 }
                 limitType:
                   type: string
-                  enum: [emails_per_day, mail_templates, mail_webhooks, mail_addresses, mail_rules, mail_storage_mb, mail_retention_days, mail_heartbeats, emails_per_minute, hme_aliases, verified_resources, verification_attempts_per_day, api_keys, mcp_connections, dns_zones, dns_records_per_zone, dns_records_total, dnssec_zones, dmarc_domains, dmarc_reports_per_day, dmarc_rows_per_day, dmarc_ingest_mb_per_day, dmarc_messages_per_day, dmarc_history_days, dmarc_detail_days, dmarc_raw_retention_days, dmarc_alert_rules, dmarc_live_tests_per_day, event_history_days]
+                  enum: [emails_per_day, mail_templates, mail_webhooks, mail_addresses, mail_rules, mail_storage_mb, mail_retention_days, mail_heartbeats, emails_per_minute, hme_aliases, verified_resources, verification_attempts_per_day, api_keys, mcp_connections, dns_zones, dns_records_per_zone, dns_records_total, dnssec_zones, dmarc_domains, dmarc_reports_per_day, dmarc_rows_per_day, dmarc_ingest_mb_per_day, dmarc_messages_per_day, dmarc_history_days, dmarc_detail_days, dmarc_raw_retention_days, dmarc_alert_rules, dmarc_live_tests_per_day, event_history_days, data_exports_per_23h]
                 requestedValue: { type: integer, minimum: 1, maximum: 100000000 }
                 reason: { type: string, maxLength: 2000 }
       responses:
@@ -457,3 +497,109 @@ paths:
         "204": { description: Deleted }
         "404": { description: Request not found or not owned by the authenticated user }
         "409": { description: Approved or denied requests cannot be deleted }
+
+  /data-exports:
+    get:
+      summary: List your data exports and rolling 23-hour allowance
+      description: Requires an interactive Clerk session JWT (API keys and MCP delegations are rejected).
+      tags: [self-service, data-export]
+      responses:
+        "200":
+          description: Recent exports and rolling allowance
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataExportOverview' }
+        "401": { description: Missing or invalid Clerk session }
+        "403": { description: API key or delegated access is not permitted }
+    post:
+      summary: Request an asynchronous cross-product user data export
+      description: >
+        Creates an asynchronous ZIP export in EU object storage covering all Kitsos products.
+        Requires a Clerk session with fresh re-authentication (<= 2 minutes), at most
+        1 active export at a time, and respects the rolling 23-hour limit (default 2,
+        configurable via data_exports_per_23h). Also triggers an HTML email notification
+        from account@notify.kitsos.net once ready or failed.
+      tags: [self-service, data-export]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                areas:
+                  type: array
+                  items: { type: string, enum: [account, keys, verify, hide-my-email, dns-hosting, dmarc, mail, notifications, audit, other] }
+                includeRawMail:
+                  type: boolean
+                  default: false
+                  description: Include stored incoming .eml files in the ZIP archive (larger download).
+                locale: { type: string, enum: [en, de, el], default: en }
+      responses:
+        "202":
+          description: Export queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataExport' }
+        "403": { description: API key rejected or Clerk re-authentication required (reverification-required) }
+        "409": { description: Another export is already pending or running }
+        "429": { description: Rolling 23-hour limit reached (includes nextAvailableAt and Retry-After) or endpoint rate limit exceeded }
+
+  /data-exports/{id}:
+    get:
+      summary: Get status of a single data export
+      tags: [self-service, data-export]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Export status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataExport' }
+        "404": { description: Not found }
+
+  /data-exports/{id}/download-link:
+    post:
+      summary: Mint a short-lived, single-use signed download URL for a ready export
+      description: >
+        Requires a Clerk session with fresh re-authentication (<= 2 minutes).
+        Returned tokens are bound to the authenticated user and consumed after a single download.
+      tags: [self-service, data-export]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttlSeconds: { type: integer, minimum: 60, maximum: 300, default: 120 }
+      responses:
+        "200":
+          description: Signed download URL (expires before or at the 24-hour archive retention boundary)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataExportDownloadLink' }
+        "403": { description: API key rejected or Clerk re-authentication required }
+        "404": { description: Not found }
+        "409": { description: Export is not ready yet }
+        "410": { description: Export archive has expired }
+
+  /data-exports/{id}/file:
+    get:
+      summary: Download a finished export ZIP archive via single-use signed user-bound token
+      security: []
+      tags: [self-service, data-export]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: token, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: ZIP archive stream
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        "403": { description: Invalid, tampered, expired, or cross-user token }
+        "410": { description: Export archive expired and removed }
