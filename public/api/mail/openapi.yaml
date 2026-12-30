@@ -12,8 +12,8 @@ info:
     transactional mail (`@notify.kitsos.net`) and legacy non-`@mail.kitsos.net` grants use Brevo.
     Incoming `@mail.kitsos.net` mail arrives via `hide-my-email` apex catch-all delegation
     (`MailInboundEntrypoint`), supporting header-only forwarding up to 25 MiB and MIME/rule
-    parsing up to 5 MiB (configurable via `MAX_INBOUND_PARSE_BYTES`), separated EU R2 storage,
-    and Queue-backed signed webhook delivery with Dead-Letter retry.
+    parsing up to 5 MiB (configurable via `MAX_INBOUND_PARSE_BYTES`), single `raw.eml` EU R2 storage
+    (20 MiB default quota, 30 days retention), and Queue-backed signed webhook delivery with Dead-Letter retry.
   contact:
     name: Kitsos
     url: https://kitsos.net/contact
@@ -274,12 +274,21 @@ components:
         calendar_summary: { type: array, nullable: true, items: { $ref: '#/components/schemas/ParsedCalendar' } }
         created_at: { type: integer }
         expires_at: { type: integer }
+    LinkWarning:
+      type: object
+      required: [text, href]
+      properties:
+        text: { type: string }
+        href: { type: string, format: uri }
     StoredMessageDetail:
       allOf:
         - { $ref: '#/components/schemas/StoredMessageSummary' }
         - type: object
           properties:
             plainText: { type: string }
+            html: { type: string, nullable: true, description: "Server-side sanitized HTML body (scripts, forms, and dangerous CSS stripped; external images blocked unless ?images=1)." }
+            hasExternalImages: { type: boolean }
+            linkWarnings: { type: array, items: { $ref: '#/components/schemas/LinkWarning' } }
             attachments: { type: array, items: { $ref: '#/components/schemas/StoredAttachment' } }
     InboxListResponse:
       type: object
@@ -478,7 +487,48 @@ paths:
         "202": { description: Scheduled via MailSchedulerDO }
         "403": { description: Sender or recipient not doubly verified, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "409": { description: Idempotency-Key payload conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        "429": { description: Daily limit exceeded, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429":
+          description: Daily UTC send limit (`daily-send-limit-exceeded`) or burst rate limit (`send-rate-limit-exceeded`) exceeded
+          headers:
+            Retry-After: { schema: { type: integer }, description: Seconds until the exceeded window resets }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, limit, used, resetAt, retryAfterSeconds, window]
+                properties:
+                  error: { type: string, enum: [daily-send-limit-exceeded, send-rate-limit-exceeded] }
+                  id: { type: string }
+                  limit: { type: integer }
+                  used: { type: integer }
+                  resetAt: { type: integer }
+                  retryAfterSeconds: { type: integer }
+                  window: { type: string, enum: [utc_calendar_day, minute] }
+
+  /send/quota:
+    get:
+      tags: [Sending]
+      summary: Get current daily (UTC calendar day) and per-minute burst sending quota (`mail:read`)
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dailyUsed, dailyLimit, dailyRemaining, dailyResetAt, dailyWindow, burstUsed, burstLimit, burstRemaining, burstResetAt, burstWindow]
+                properties:
+                  dailyUsed: { type: integer }
+                  dailyLimit: { type: integer }
+                  dailyRemaining: { type: integer }
+                  dailyResetAt: { type: integer }
+                  dailyWindow: { type: string, enum: [utc_calendar_day] }
+                  burstUsed: { type: integer }
+                  burstLimit: { type: integer }
+                  burstRemaining: { type: integer }
+                  burstResetAt: { type: integer }
+                  burstWindow: { type: string, enum: [minute] }
 
   /history:
     get:
@@ -760,14 +810,18 @@ paths:
   /inbox/{messageId}:
     get:
       tags: [Inbox]
-      summary: Fetch plain-text message body from EU R2 + .ics summary + signed attachment links (`mail:inbox:read`)
-      description: Never returns untrusted HTML content.
+      summary: Fetch plain-text and sanitized HTML message body from EU R2 + .ics summary + signed attachment links (`mail:inbox:read`)
+      description: Sanitizes HTML server-side via allowlist sanitize-html + linkedom inspection; external images remain blocked unless `images=1` is passed.
       security: [{ apiKey: [] }]
       parameters:
         - { name: messageId, in: path, required: true, schema: { type: string } }
+        - name: images
+          in: query
+          schema: { type: string, enum: ["1", "true"] }
+          description: Opt-in to allow public HTTPS/HTTP external images inside sanitized `html`.
       responses:
         "200":
-          description: Plain-text message detail
+          description: Sanitized message detail
           content: { application/json: { schema: { $ref: '#/components/schemas/StoredMessageDetail' } } }
     delete:
       tags: [Inbox]

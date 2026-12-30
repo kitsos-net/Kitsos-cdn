@@ -129,7 +129,7 @@ components:
         appId: { type: string }
         limitType:
           type: string
-          enum: [emails_per_day, mail_templates, mail_webhooks, mail_addresses, mail_rules, mail_storage_mb, mail_retention_days, mail_heartbeats, hme_aliases, verified_resources, verification_attempts_per_day, api_keys, mcp_connections, dns_zones, dns_records_per_zone, dns_records_total, dnssec_zones, dmarc_domains, dmarc_reports_per_day, dmarc_rows_per_day, dmarc_ingest_mb_per_day, dmarc_messages_per_day, dmarc_history_days, dmarc_detail_days, dmarc_raw_retention_days, dmarc_alert_rules, dmarc_live_tests_per_day, event_history_days]
+          enum: [emails_per_day, mail_templates, mail_webhooks, mail_addresses, mail_rules, mail_storage_mb, mail_retention_days, mail_heartbeats, emails_per_minute, hme_aliases, verified_resources, verification_attempts_per_day, api_keys, mcp_connections, dns_zones, dns_records_per_zone, dns_records_total, dnssec_zones, dmarc_domains, dmarc_reports_per_day, dmarc_rows_per_day, dmarc_ingest_mb_per_day, dmarc_messages_per_day, dmarc_history_days, dmarc_detail_days, dmarc_raw_retention_days, dmarc_alert_rules, dmarc_live_tests_per_day, event_history_days]
         limitValue: { type: integer, minimum: 1 }
         currentValue: { type: integer, minimum: 0 }
         remaining: { type: integer, minimum: 0 }
@@ -438,7 +438,7 @@ paths:
                 appId: { type: string, maxLength: 63 }
                 limitType:
                   type: string
-                  enum: [emails_per_day, mail_templates, mail_webhooks, mail_addresses, mail_rules, mail_storage_mb, mail_retention_days, mail_heartbeats, hme_aliases, verified_resources, verification_attempts_per_day, api_keys, mcp_connections, dns_zones, dns_records_per_zone, dns_records_total, dnssec_zones, dmarc_domains, dmarc_reports_per_day, dmarc_rows_per_day, dmarc_ingest_mb_per_day, dmarc_messages_per_day, dmarc_history_days, dmarc_detail_days, dmarc_raw_retention_days, dmarc_alert_rules, dmarc_live_tests_per_day, event_history_days]
+                  enum: [emails_per_day, mail_templates, mail_webhooks, mail_addresses, mail_rules, mail_storage_mb, mail_retention_days, mail_heartbeats, emails_per_minute, hme_aliases, verified_resources, verification_attempts_per_day, api_keys, mcp_connections, dns_zones, dns_records_per_zone, dns_records_total, dnssec_zones, dmarc_domains, dmarc_reports_per_day, dmarc_rows_per_day, dmarc_ingest_mb_per_day, dmarc_messages_per_day, dmarc_history_days, dmarc_detail_days, dmarc_raw_retention_days, dmarc_alert_rules, dmarc_live_tests_per_day, event_history_days]
                 requestedValue: { type: integer, minimum: 1, maximum: 100000000 }
                 reason: { type: string, maxLength: 2000 }
       responses:
